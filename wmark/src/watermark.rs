@@ -1,3 +1,6 @@
+#[cfg(any(feature = "std", feature = "future"))]
+mod tracker;
+
 #[cfg(feature = "std")]
 mod std_;
 #[cfg(feature = "std")]

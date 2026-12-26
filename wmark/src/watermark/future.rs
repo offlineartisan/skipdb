@@ -1,28 +1,21 @@
 use async_channel::{unbounded, Receiver, Sender};
-use atomic_refcell::AtomicRefCell as RefCell;
 use crossbeam_utils::CachePadded;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use smallvec_wrapper::MediumVec;
 
-use core::{
-  cmp::Reverse,
-  sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "std")]
-use std::{
-  borrow::Cow,
-  collections::{BinaryHeap, HashMap},
-  sync::Arc,
-};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 #[cfg(not(feature = "std"))]
-use alloc::{borrow::Cow, collections::BinaryHeap};
+use alloc::borrow::Cow;
 
 #[cfg(not(feature = "std"))]
 use hashbrown::HashMap;
 
+use super::tracker::PendingTracker;
 use crate::{AsyncCloser, AsyncSpawner, WaterMarkError};
 
 type Result<T> = core::result::Result<T, WaterMarkError>;
@@ -54,76 +47,28 @@ impl<S: AsyncSpawner> Inner<S> {
   async fn process(&self, closer: AsyncCloser<S>) {
     scopeguard::defer!(closer.done(););
 
-    let mut indices: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
-    // pending maps raft proposal index to the number of pending mutations for this proposal.
-    let pending: RefCell<HashMap<u64, i64>> = RefCell::new(HashMap::new());
-    let waiters: RefCell<HashMap<u64, MediumVec<oneshot::Sender<()>>>> =
-      RefCell::new(HashMap::new());
+    let mut tracker = PendingTracker::new();
+    let mut waiters: HashMap<u64, MediumVec<oneshot::Sender<()>>> = HashMap::new();
 
-    let mut process_one = |idx: u64, done: bool| {
-      // If not already done, then set. Otherwise, don't undo a done entry.
-      let mut pending = pending.borrow_mut();
-      let mut waiters = waiters.borrow_mut();
-
-      if !pending.contains_key(&idx) {
-        indices.push(Reverse(idx));
+    #[inline]
+    fn notify_waiters(
+      waiters: &mut HashMap<u64, MediumVec<oneshot::Sender<()>>>,
+      done_until: u64,
+      until: u64,
+    ) {
+      if waiters.is_empty() {
+        return;
       }
-
-      let mut delta = 1;
-      if done {
-        delta = -1;
-      }
-      pending
-        .entry(idx)
-        .and_modify(|v| *v += delta)
-        .or_insert(delta);
-
-      // Update mark by going through all indices in order; and checking if they have
-      // been done. Stop at the first index, which isn't done.
-      let done_until = self.done_until.load(Ordering::SeqCst);
-      assert!(
-        done_until <= idx,
-        "name: {}, done_until: {}, idx: {}",
-        self.name,
-        done_until,
-        idx
-      );
-
-      let mut until = done_until;
-
-      while !indices.is_empty() {
-        let min = indices.peek().unwrap().0;
-        if let Some(done) = pending.get(&min) {
-          if done.gt(&0) {
-            break; // len(indices) will be > 0.
-          }
-        }
-        // Even if done is called multiple times causing it to become
-        // negative, we should still pop the index.
-        indices.pop();
-        pending.remove(&min);
-        until = min;
-      }
-
-      if until != done_until {
-        assert_eq!(
-          self
-            .done_until
-            .compare_exchange(done_until, until, Ordering::SeqCst, Ordering::Acquire),
-          Ok(done_until)
-        );
-      }
-
       if until - done_until <= waiters.len() as u64 {
         // Close channel and remove from waiters.
         (done_until + 1..=until).for_each(|idx| {
           let _ = waiters.remove(&idx);
         });
       } else {
-        // Close and drop idx <= util channels.
+        // Close and drop idx <= until channels.
         waiters.retain(|idx, _| *idx > until);
       }
-    };
+    }
 
     let closer = closer.listen();
     loop {
@@ -137,13 +82,46 @@ impl<S: AsyncSpawner> Inner<S> {
                 if done_until >= index {
                   let _ = wait_tx; // Close channel.
                 } else {
-                  waiters.borrow_mut().entry(index).or_default().push(wait_tx);
+                  waiters.entry(index).or_default().push(wait_tx);
                 }
               }
             } else {
-              match mark.index {
-                MarkIndex::Single(idx) => process_one(idx, mark.done),
-                MarkIndex::Multiple(indices) => indices.into_iter().for_each(|idx| process_one(idx, mark.done)),
+              let done_until = self.done_until.load(Ordering::SeqCst);
+              let until = match mark.index {
+                MarkIndex::Single(idx) => {
+                  assert!(
+                    done_until <= idx,
+                    "name: {}, done_until: {}, idx: {}",
+                    self.name,
+                    done_until,
+                    idx
+                  );
+                  tracker.process_one(idx, mark.done, done_until)
+                }
+                MarkIndex::Multiple(indices) => {
+                  let mut cur = done_until;
+                  for idx in indices {
+                    assert!(
+                      cur <= idx,
+                      "name: {}, done_until: {}, idx: {}",
+                      self.name,
+                      cur,
+                      idx
+                    );
+                    cur = tracker.process_one(idx, mark.done, cur);
+                  }
+                  cur
+                }
+              };
+
+              if until != done_until {
+                assert_eq!(
+                  self
+                    .done_until
+                    .compare_exchange(done_until, until, Ordering::SeqCst, Ordering::Acquire),
+                  Ok(done_until)
+                );
+                notify_waiters(&mut waiters, done_until, until);
               }
             }
           },
